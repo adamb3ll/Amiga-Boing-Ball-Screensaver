@@ -5,10 +5,10 @@
 #include "core/BoingPhysics.h"
 #include "core/BoingRenderer.h"
 #include "core/BoingConfig.h"
+#import <OpenGL/OpenGL.h>
 #import <os/log.h>
 #import <mach/mach.h>
 #import <dispatch/dispatch.h>
-
 static os_log_t getLog() {
     static os_log_t log = NULL;
     static dispatch_once_t onceToken;
@@ -20,8 +20,223 @@ static os_log_t getLog() {
 
 @implementation MacBoingBallView
 
-+ (void)load {
-    // Class loaded by runtime
+// Get the expected drawable pixel size (backing pixels) from the window's contentView.
+// This represents what we WANT the OpenGL drawable size to be.
+- (BOOL)getExpectedBackingPixelSizeW:(int*)outW h:(int*)outH {
+    // Source A: contentView backing size (best when layout is correct)
+    int w1 = 0, h1 = 0;
+    if (self.window && self.window.contentView) {
+        NSRect bounds = [self.window.contentView bounds];
+        NSRect backingBounds = [self.window.contentView convertRectToBacking:bounds];
+        w1 = (int)backingBounds.size.width;
+        h1 = (int)backingBounds.size.height;
+    } else {
+        NSRect bounds = [self bounds];
+        NSRect backingBounds = [self convertRectToBacking:bounds];
+        w1 = (int)backingBounds.size.width;
+        h1 = (int)backingBounds.size.height;
+    }
+
+    // Source B: screen frame in points × backingScaleFactor (often more stable after wake/KVM flips)
+    int w2 = 0, h2 = 0;
+    if (self.window && self.window.screen) {
+        NSScreen* screen = self.window.screen;
+        const CGFloat scale = [screen backingScaleFactor];
+        const NSRect framePts = [screen frame];
+        w2 = (int)lrint(framePts.size.width * scale);
+        h2 = (int)lrint(framePts.size.height * scale);
+    }
+
+    // If the screensaver host temporarily creates a window that is NOT actually fullscreen on the target
+    // NSScreen (we've seen "ultrawide screenId but retina-sized winFrame"), prefer the contentView backing
+    // size so our viewport/physics match the actual drawable we can render into. We'll separately try to
+    // nudge the window to the correct fullscreen frame during settling passes.
+    BOOL windowMatchesScreen = YES;
+    if (self.window && self.window.screen) {
+        const NSRect wf = [self.window frame];
+        const NSRect sf = [self.window.screen frame];
+        const CGFloat eps = 1.0;
+        windowMatchesScreen =
+            (fabs(wf.size.width - sf.size.width) < eps) &&
+            (fabs(wf.size.height - sf.size.height) < eps);
+    }
+
+    // Pick the candidate with the larger pixel area.
+    // Important: width/height can trade off between monitors (e.g. ultrawide 5120×1440 vs retina 3360×1890),
+    // so requiring both dimensions to be larger is wrong and can pin us to the smaller render size.
+    int w = 0, h = 0;
+    long long bestArea = 0;
+    if (w1 > 0 && h1 > 0) {
+        w = w1; h = h1;
+        bestArea = (long long)w1 * (long long)h1;
+    }
+    if (windowMatchesScreen && w2 > 0 && h2 > 0) {
+        const long long area2 = (long long)w2 * (long long)h2;
+        if (area2 > bestArea) {
+            w = w2; h = h2;
+            bestArea = area2;
+        }
+    }
+
+    if (w <= 0 || h <= 0) return NO;
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    return YES;
+}
+
+// Get the ACTUAL OpenGL drawable backing size (in pixels) from the CGL context.
+// If the context is bound to the wrong drawable (e.g. other monitor), this will reflect that.
+- (BOOL)getCurrentDrawablePixelSizeW:(int*)outW h:(int*)outH {
+    if (!_glContext) return NO;
+    CGLContextObj cgl = [_glContext CGLContextObj];
+    if (!cgl) return NO;
+    GLint dims[2] = {0, 0};
+    CGLError err = CGLGetParameter(cgl, kCGLCPSurfaceBackingSize, dims);
+    if (err != kCGLNoError) return NO;
+    if (dims[0] <= 0 || dims[1] <= 0) return NO;
+    if (outW) *outW = (int)dims[0];
+    if (outH) *outH = (int)dims[1];
+    return YES;
+}
+
+// Rebind the OpenGL context to this view's drawable.
+// In ScreenSaver hosts, the underlying drawable can occasionally be stale/wrong on the first run.
+// Doing this at run start is cheap and tends to stabilise multi-monitor behaviour.
+- (void)rebindOpenGLDrawableIfPossible {
+    if (!_glContext) return;
+    [_glContext makeCurrentContext];
+    [_glContext clearDrawable];
+    [_glContext setView:self];
+    [_glContext update];
+}
+
+// Last-resort recovery: rebuild the OpenGL context + core modules once.
+// This mimics the “second/third run fixes it” effect without requiring the user to re-run.
+- (void)attemptGLRecoveryOnce {
+    if (_didAttemptGLRecovery) return;
+    _didAttemptGLRecovery = YES;
+    if (!_glContext) return;
+
+    // Clean up renderer GL resources while context is valid.
+    if (_renderer) {
+        [_glContext makeCurrentContext];
+        _renderer->Cleanup();
+        glFlush();
+        [NSOpenGLContext clearCurrentContext];
+    }
+
+    // Recreate context + modules.
+    [self cleanupOpenGL];
+    [self setupOpenGL];
+    [self initializeModules];
+
+    // Rebind/update one more time.
+    [self rebindOpenGLDrawableIfPossible];
+    [self updateViewportUsingBackingSizeAutoPhysicsReset];
+}
+
+// Update viewport/projection using backing (pixel) size.
+// If resetPhysics is YES, re-initialises physics bounds (which resets ball position as per existing behaviour).
+- (void)updateViewportUsingBackingSizeResetPhysics:(BOOL)resetPhysics {
+    if (!_glContext || !_renderer) return;
+    [_glContext makeCurrentContext];
+    [_glContext update];
+
+    int pixelW = 0, pixelH = 0;
+    if (![self getExpectedBackingPixelSizeW:&pixelW h:&pixelH]) return;
+
+    float wallX, wallZ, floorY;
+    _renderer->SetViewport(pixelW, pixelH, wallX, wallZ, floorY);
+    _cachedBounds = NSMakeSize(pixelW, pixelH);
+
+    if (resetPhysics && _physics) {
+        _physics->Initialize(wallX, wallZ, floorY);
+    }
+}
+
+// Update viewport, and only reset physics if the newly computed world bounds differ from current physics bounds.
+// This lets us "settle" after wake/screen changes without needlessly restarting the ball.
+- (void)updateViewportUsingBackingSizeAutoPhysicsReset {
+    if (!_glContext || !_renderer) return;
+    [_glContext makeCurrentContext];
+    [_glContext update];
+
+    int pixelW = 0, pixelH = 0;
+    if (![self getExpectedBackingPixelSizeW:&pixelW h:&pixelH]) return;
+
+    float wallX, wallZ, floorY;
+    _renderer->SetViewport(pixelW, pixelH, wallX, wallZ, floorY);
+    _cachedBounds = NSMakeSize(pixelW, pixelH);
+
+    if (_physics) {
+        const float eps = 0.01f;
+        const float curWallX = _physics->GetWallX();
+        const float curWallZ = _physics->GetWallZ();
+        const float curFloorY = _physics->GetFloorY();
+        const bool boundsDiffer =
+            fabsf(curWallX - wallX) > eps ||
+            fabsf(curWallZ - wallZ) > eps ||
+            fabsf(curFloorY - floorY) > eps;
+        if (boundsDiffer) {
+            _physics->Initialize(wallX, wallZ, floorY);
+        }
+    }
+}
+
+// Same as updateViewportUsingBackingSizeAutoPhysicsReset but without the expensive [_glContext update].
+// Use this for per-frame settling nudges where the view isn't actually moving/resizing.
+- (void)updateViewportUsingBackingSizeAutoPhysicsReset_NoContextUpdate {
+    if (!_glContext || !_renderer) return;
+    [_glContext makeCurrentContext];
+
+    int pixelW = 0, pixelH = 0;
+    if (![self getExpectedBackingPixelSizeW:&pixelW h:&pixelH]) return;
+
+    float wallX, wallZ, floorY;
+    _renderer->SetViewport(pixelW, pixelH, wallX, wallZ, floorY);
+    _cachedBounds = NSMakeSize(pixelW, pixelH);
+
+    if (_physics) {
+        const float eps = 0.01f;
+        const float curWallX = _physics->GetWallX();
+        const float curWallZ = _physics->GetWallZ();
+        const float curFloorY = _physics->GetFloorY();
+        const bool boundsDiffer =
+            fabsf(curWallX - wallX) > eps ||
+            fabsf(curWallZ - wallZ) > eps ||
+            fabsf(curFloorY - floorY) > eps;
+        if (boundsDiffer) {
+            _physics->Initialize(wallX, wallZ, floorY);
+        }
+    }
+}
+
+// Wake notification handler (screen/display state can be transient for a short period).
+- (void)workspaceDidWake:(NSNotification*)note {
+    // After wake, the display pipeline can report transient drawable sizes briefly.
+    // Defer animation until the drawable size/viewport stabilises.
+    if (_platform) {
+        _awaitingStableDrawable = YES;
+        _stableDrawableFrames = 0;
+        _lastObservedDrawablePixels = NSMakeSize(0, 0);
+        _drawableSettleDeadline = _platform->GetHighResolutionTime() + 3.0;
+        _didAttemptGLRecovery = NO;
+        _nextSettleNudgeTime = 0.0;
+        _didFullRebindThisSettle = NO;
+    }
+}
+
+// Display configuration changed (KVM switches, monitor added/removed, DPI mode changes, etc.)
+- (void)screenParametersChanged:(NSNotification*)note {
+    if (_platform) {
+        _awaitingStableDrawable = YES;
+        _stableDrawableFrames = 0;
+        _lastObservedDrawablePixels = NSMakeSize(0, 0);
+        _drawableSettleDeadline = _platform->GetHighResolutionTime() + 3.0;
+        _didAttemptGLRecovery = NO;
+        _nextSettleNudgeTime = 0.0;
+        _didFullRebindThisSettle = NO;
+    }
 }
 
 + (void)initialize {
@@ -50,6 +265,15 @@ static os_log_t getLog() {
         _fullscreenTimer = nil;
         _isAnimating = NO;  // Start with animation stopped
         _cachedIsPreview = isPreview;  // Cache isPreview
+        _awaitingStableDrawable = NO;
+        _lastObservedDrawablePixels = NSMakeSize(0, 0);
+        _stableDrawableFrames = 0;
+        _drawableSettleDeadline = 0.0;
+        _didAttemptGLRecovery = NO;
+        _ignoreDrawableSizeQuery = NO;
+        _mismatchFrames = 0;
+        _nextSettleNudgeTime = 0.0;
+        _didFullRebindThisSettle = NO;
         
         [self setAnimationTimeInterval:1.0/120.0];  // 120 FPS
         
@@ -91,6 +315,22 @@ static os_log_t getLog() {
                                                                      name:@"com.apple.screensaver.didstop"
                                                                    object:nil];
         }
+
+        // Listen for system wake events. After wake, macOS sometimes reports the wrong drawable size briefly.
+        if (!isPreview) {
+            [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+                                                                   selector:@selector(workspaceDidWake:)
+                                                                       name:NSWorkspaceDidWakeNotification
+                                                                     object:nil];
+        }
+
+        // Listen for display configuration changes (KVM switches are effectively this).
+        if (!isPreview) {
+            [[NSNotificationCenter defaultCenter] addObserver:self
+                                                     selector:@selector(screenParametersChanged:)
+                                                         name:NSApplicationDidChangeScreenParametersNotification
+                                                                   object:nil];
+        }
     }
     return self;
 }
@@ -100,6 +340,14 @@ static os_log_t getLog() {
     if (![self isPreview]) {
         [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     }
+
+    // Unregister wake notifications
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+
+    // Unregister display configuration notifications
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:NSApplicationDidChangeScreenParametersNotification
+                                                  object:nil];
     
     // Stop animation and sounds immediately
     _isAnimating = NO;
@@ -228,15 +476,20 @@ static os_log_t getLog() {
     
     [_glContext makeCurrentContext];
     
-    NSRect bounds = [self bounds];
+    // Use backing (pixel) size for OpenGL viewport/projection.
+    int pixelW = 0, pixelH = 0;
+    if (![self getExpectedBackingPixelSizeW:&pixelW h:&pixelH]) {
+        pixelW = 1;
+        pixelH = 1;
+    }
     
     // Initialize renderer
     _renderer = new BoingRenderer();
-    _renderer->Initialize((int)bounds.size.width, (int)bounds.size.height);
+    _renderer->Initialize(pixelW, pixelH);
     
     // Get world bounds from renderer
     float wallX, wallZ, floorY;
-    _renderer->SetViewport((int)bounds.size.width, (int)bounds.size.height, 
+    _renderer->SetViewport(pixelW, pixelH,
                           wallX, wallZ, floorY);
     
     // Initialize physics
@@ -330,22 +583,9 @@ static os_log_t getLog() {
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
     
-    // Update cached bounds
-    _cachedBounds = newSize;
-    
-    // Update viewport for both preview and full-screen modes
-    if (_glContext && _renderer) {
-        [_glContext makeCurrentContext];
-        [_glContext update];
-        
-        float wallX, wallZ, floorY;
-        _renderer->SetViewport((int)newSize.width, (int)newSize.height,
-                              wallX, wallZ, floorY);
-        
-        if (_physics) {
-            _physics->Initialize(wallX, wallZ, floorY);
-        }
-    }
+    // Use a fresh drawable binding when sizing changes.
+    [self rebindOpenGLDrawableIfPossible];
+    [self updateViewportUsingBackingSizeResetPhysics:YES];
 }
 
 - (BOOL)wantsLayer {
@@ -370,19 +610,10 @@ static os_log_t getLog() {
     }
     
     if (self.window && _glContext) {
-        [_glContext makeCurrentContext];
-        [_glContext update];  // Critical: update context when view moves to new window/screen
-        
-        // Update cached bounds
-        NSRect bounds = [self bounds];
-        _cachedBounds = bounds.size;
-        
-        // Update viewport and physics when view moves to ensure correct rendering on all screens
-        if (_renderer && _physics) {
-            float wallX, wallZ, floorY;
-            _renderer->SetViewport((int)bounds.size.width, (int)bounds.size.height, wallX, wallZ, floorY);
-            _physics->Initialize(wallX, wallZ, floorY);
-        }
+        // Critical: update context when view moves to new window/screen.
+        // Also rebind drawable to avoid "first run wrong drawable" issues.
+        [self rebindOpenGLDrawableIfPossible];
+        [self updateViewportUsingBackingSizeResetPhysics:YES];
         
         // For full-screen mode, startAnimation is never called by the system
         // so we need to start our timer here
@@ -424,7 +655,7 @@ static os_log_t getLog() {
     [super startAnimation];
     
     _isAnimating = YES;  // Mark animation as active
-    
+
     // Reload config when animation starts (respects config setting)
     if (_platform && _config) {
         *_config = _platform->LoadConfig();
@@ -445,8 +676,24 @@ static os_log_t getLog() {
     
     // Ensure context is properly set up
     if (_glContext) {
-        [_glContext makeCurrentContext];
-        [_glContext update];
+        [self rebindOpenGLDrawableIfPossible];
+        [self updateViewportUsingBackingSizeAutoPhysicsReset];
+    }
+
+    // Gate animation until the drawable/viewport stabilises (prevents bottom-left “first frames” glitches).
+    if (![self isPreview] && _platform) {
+        // Don’t shorten an existing (wake-driven) deadline if present.
+        const double now = _platform->GetHighResolutionTime();
+        if (!_awaitingStableDrawable) {
+            _awaitingStableDrawable = YES;
+            _stableDrawableFrames = 0;
+            _lastObservedDrawablePixels = NSMakeSize(0, 0);
+            _drawableSettleDeadline = now + 1.5;
+            _nextSettleNudgeTime = 0.0;
+            _didFullRebindThisSettle = NO;
+        } else if (_drawableSettleDeadline <= 0.0) {
+            _drawableSettleDeadline = now + 3.0;
+        }
     }
     
     // For full-screen mode, we need to explicitly create a timer
@@ -575,17 +822,231 @@ static os_log_t getLog() {
     // NOTE: Do NOT call update() here - it's expensive and only needed when view moves to new window
     // update() is already called in viewDidMoveToWindow and setFrameSize
     
-    // Get current bounds - always use bounds (view-relative) not frame (window-relative)
-    NSRect bounds = [self bounds];
+    int expectedW = 0, expectedH = 0;
+    if (![self getExpectedBackingPixelSizeW:&expectedW h:&expectedH]) {
+        expectedW = 1;
+        expectedH = 1;
+    }
+
+    // Helper to query the actual drawable backing size.
+    // Note: we've observed kCGLNoError with dims={0,0} (no surface bound yet), which should be treated as failure.
+    auto queryDrawableOnce = [&](int& outW, int& outH, CGLError& outErr) -> bool {
+        if (!_glContext) { outErr = kCGLBadContext; return false; }
+        CGLContextObj cgl = [_glContext CGLContextObj];
+        if (!cgl) { outErr = kCGLBadContext; return false; }
+        GLint dims[2] = {0, 0};
+        outErr = CGLGetParameter(cgl, kCGLCPSurfaceBackingSize, dims);
+        if (outErr != kCGLNoError) return false;
+        if (dims[0] <= 0 || dims[1] <= 0) return false;
+        outW = (int)dims[0];
+        outH = (int)dims[1];
+        return true;
+    };
+
+    int drawableW = 0, drawableH = 0;
+    BOOL haveDrawableSize = NO;
+    CGLError drawableErr = (CGLError)-999; // sentinel
     
-    // Only update viewport if size changed (avoid recalculating projection matrix every frame)
-    if (bounds.size.width != _cachedBounds.width || bounds.size.height != _cachedBounds.height) {
-        _cachedBounds = bounds.size;
-        float wallX, wallZ, floorY;
-        _renderer->SetViewport((int)bounds.size.width, (int)bounds.size.height, wallX, wallZ, floorY);
-        if (_physics) {
-            _physics->Initialize(wallX, wallZ, floorY);
+    // If we've already determined drawable size queries are unreliable for this instance/run,
+    // don't keep calling into CGL for backing size (it will just return 0x0 forever and cause thrash).
+    if (_ignoreDrawableSizeQuery && ![self isPreview]) {
+        drawableW = expectedW;
+        drawableH = expectedH;
+        haveDrawableSize = YES;
+        drawableErr = kCGLNoError;
+    } else if (_awaitingStableDrawable && ![self isPreview]) {
+        haveDrawableSize = queryDrawableOnce(drawableW, drawableH, drawableErr) ? YES : NO;
+        // If still unknown, keep 0×0; the settle loop will keep trying to rebind/update.
+    } else {
+        // Normal path: try a few ways to get a valid drawable size before rendering.
+        haveDrawableSize = queryDrawableOnce(drawableW, drawableH, drawableErr) ? YES : NO;
+        if (!haveDrawableSize) {
+            [_glContext update];
+            haveDrawableSize = queryDrawableOnce(drawableW, drawableH, drawableErr) ? YES : NO;
         }
+        if (!haveDrawableSize) {
+            [self rebindOpenGLDrawableIfPossible];
+            haveDrawableSize = queryDrawableOnce(drawableW, drawableH, drawableErr) ? YES : NO;
+        }
+    if (!haveDrawableSize) {
+            if (! [self isPreview]) {
+            if (!_awaitingStableDrawable) {
+                    _awaitingStableDrawable = YES;
+                    _stableDrawableFrames = 0;
+                    _lastObservedDrawablePixels = NSMakeSize(0, 0);
+                    _drawableSettleDeadline = _platform->GetHighResolutionTime() + 3.0;
+                    _didAttemptGLRecovery = NO;
+                }
+                return;
+            }
+            // Preview fallback: best effort.
+            drawableW = expectedW;
+            drawableH = expectedH;
+            haveDrawableSize = YES;
+        }
+    }
+
+    // While the drawable is settling (esp. immediately after wake), keep rebinding/updating viewport,
+    // and keep trying until stable. Important: do NOT render only blank frames here.
+    // We previously drew black while settling, but if macOS never reports a valid drawable backing
+    // size (kCGLNoError + dims={0,0}), that results in a permanent black screen even though the
+    // OpenGL surface may still be drawable. Instead, freeze physics but continue rendering.
+    if (_awaitingStableDrawable && ![self isPreview]) {
+        GLint currentViewport[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_VIEWPORT, currentViewport);
+        const int glW = (int)currentViewport[2];
+        const int glH = (int)currentViewport[3];
+
+        // If we can query the drawable size, require full agreement:
+        //   expected == drawable == glViewport
+        // If we CANNOT query the drawable size (kCGLNoError + dims={0,0}), fall back to:
+        //   expected == glViewport
+        // This avoids getting stuck in settle mode forever on macOS hosts that refuse to report
+        // a surface backing size even while the OpenGL surface is clearly drawable.
+        const bool drawableMatchesExpected = (haveDrawableSize && drawableW == expectedW && drawableH == expectedH);
+        const bool viewportMatchesDrawable = (haveDrawableSize && glW == drawableW && glH == drawableH);
+        const bool viewportMatchesExpected = (glW == expectedW && glH == expectedH);
+
+        const int observedW = haveDrawableSize ? drawableW : expectedW;
+        const int observedH = haveDrawableSize ? drawableH : expectedH;
+        const bool sameAsLast =
+            ((int)_lastObservedDrawablePixels.width == observedW &&
+             (int)_lastObservedDrawablePixels.height == observedH);
+
+        const bool stableThisFrame =
+            haveDrawableSize ? (drawableMatchesExpected && viewportMatchesDrawable)
+                             : viewportMatchesExpected;
+
+        if (sameAsLast && stableThisFrame) {
+            _stableDrawableFrames++;
+        } else {
+            _stableDrawableFrames = 0;
+            _lastObservedDrawablePixels = NSMakeSize(observedW, observedH);
+        }
+
+        // If the host has created a window that isn't actually fullscreen on its claimed screen yet,
+        // try to nudge it. This can happen transiently (we've seen ultrawide screenId with retina-sized winFrame).
+        if (self.window && self.window.screen) {
+            const NSRect wf = [self.window frame];
+            const NSRect sf = [self.window.screen frame];
+            const CGFloat eps = 1.0;
+            const BOOL windowMatchesScreen =
+                (fabs(wf.size.width - sf.size.width) < eps) &&
+                (fabs(wf.size.height - sf.size.height) < eps);
+            if (!windowMatchesScreen) {
+                [self.window setFrame:sf display:YES];
+            }
+        }
+
+        // Nudge drawable/viewport while we wait (throttled to avoid startup stutter).
+        const double nowForNudge = _platform->GetHighResolutionTime();
+        if (_nextSettleNudgeTime <= 0.0 || nowForNudge >= _nextSettleNudgeTime) {
+            _nextSettleNudgeTime = nowForNudge + 0.25; // 4Hz is plenty for settling
+
+            if (!_didFullRebindThisSettle) {
+                [self rebindOpenGLDrawableIfPossible]; // clearDrawable + setView + update
+                _didFullRebindThisSettle = YES;
+            } else {
+                // Lightweight update (no clearDrawable / setView)
+                [_glContext update];
+            }
+            [self updateViewportUsingBackingSizeAutoPhysicsReset_NoContextUpdate];
+        }
+
+        const double now = _platform->GetHighResolutionTime();
+        if (_stableDrawableFrames >= 8) {
+            // CRITICAL: Re-check viewport one final time before exiting settle mode.
+            // If the viewport doesn't match expected, something went wrong and we should NOT exit.
+            GLint finalViewport[4] = {0, 0, 0, 0};
+            glGetIntegerv(GL_VIEWPORT, finalViewport);
+            const int finalGlW = (int)finalViewport[2];
+            const int finalGlH = (int)finalViewport[3];
+            const bool finalViewportMatches = (finalGlW == expectedW && finalGlH == expectedH);
+            
+            if (!finalViewportMatches) {
+                // Viewport is wrong - don't exit settle mode, reset counter.
+                _stableDrawableFrames = 0;
+                _lastObservedDrawablePixels = NSMakeSize(0, 0);
+                // Force a viewport update on next nudge.
+                _nextSettleNudgeTime = 0.0;
+                _didFullRebindThisSettle = NO;
+            } else {
+                // If we never managed to query a drawable size during settling but the viewport was stable and
+                // we were able to render, treat drawable queries as unreliable for this instance/run.
+                if (!haveDrawableSize && !_ignoreDrawableSizeQuery) {
+                    _ignoreDrawableSizeQuery = YES;
+                }
+                _awaitingStableDrawable = NO;
+                _nextSettleNudgeTime = 0.0;
+                _didFullRebindThisSettle = NO;
+            }
+        } else if (_drawableSettleDeadline > 0.0 && now > _drawableSettleDeadline) {
+            // Timed out: first try a one-time GL recovery (rebuild context/modules).
+            if (!_didAttemptGLRecovery) {
+                [self attemptGLRecoveryOnce];
+                // Give it a bit more time after recovery.
+                _drawableSettleDeadline = now + 2.0;
+                _stableDrawableFrames = 0;
+                _lastObservedDrawablePixels = NSMakeSize(0, 0);
+            } else {
+                // Still not stable after recovery – force the screensaver host process to restart.
+                // This is heavy-handed but preferable to rendering incorrectly forever.
+                os_log(getLog(), "Drawable never stabilised after wake; exiting to force restart");
+                exit(0);
+            }
+        }
+
+        // Render a frame (without advancing physics) so we never get stuck showing black.
+        // The physics update is gated in animateOneFrame/animateAndRenderFrame while settling.
+        _renderer->RenderFrame(*_physics, *_renderConfig, 0.0f);
+        [_glContext flushBuffer];
+        return;
+    }
+
+    // If pixel size changed, update viewport AND reinit physics bounds (matches existing behaviour).
+    // If pixel size is the same but the GL viewport has drifted (can happen between runs),
+    // re-apply the viewport/projection WITHOUT resetting physics.
+    const int cachedW = (int)_cachedBounds.width;
+    const int cachedH = (int)_cachedBounds.height;
+
+    GLint currentViewport[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, currentViewport);
+    const int glW = (int)currentViewport[2];
+    const int glH = (int)currentViewport[3];
+
+    const bool pixelSizeChanged = (expectedW != cachedW || expectedH != cachedH);
+    const bool glViewportMismatch = (glW != drawableW || glH != drawableH);
+    const bool drawableWrong = (drawableW != expectedW || drawableH != expectedH);
+
+    // If we detect persistent mismatch during normal rendering, force a settle cycle.
+    // This makes the fix self-healing mid-session (wake/KVM flips can happen while saver isn’t running).
+    if ((drawableWrong || glViewportMismatch) && ![self isPreview]) {
+        _mismatchFrames++;
+    } else {
+        _mismatchFrames = 0;
+    }
+
+    if (! [self isPreview] && _mismatchFrames >= 5) {
+        _awaitingStableDrawable = YES;
+        _stableDrawableFrames = 0;
+        _lastObservedDrawablePixels = NSMakeSize(0, 0);
+        _drawableSettleDeadline = _platform->GetHighResolutionTime() + 3.0;
+        return;
+    }
+
+    if (drawableWrong) {
+        // Bound to the wrong drawable (common with KVM switches / wake). Go back into settle mode.
+        _awaitingStableDrawable = YES;
+        _stableDrawableFrames = 0;
+        _lastObservedDrawablePixels = NSMakeSize(0, 0);
+        _drawableSettleDeadline = _platform->GetHighResolutionTime() + 3.0;
+        return;
+    } else if (pixelSizeChanged) {
+        [self updateViewportUsingBackingSizeAutoPhysicsReset];
+    } else if (glViewportMismatch) {
+        // Drawable might be stale; do a lightweight rebind, then set viewport without resetting physics.
+        [self rebindOpenGLDrawableIfPossible];
+        [self updateViewportUsingBackingSizeAutoPhysicsReset];
     }
     
     // Calculate delta time for FPS display
@@ -626,6 +1087,10 @@ static os_log_t getLog() {
     if (!_isAnimating) {
         return;
     }
+
+    // If we’re waiting for a stable drawable, still advance physics.
+    // We now exit settle mode based on viewport stability when drawable size queries are unavailable,
+    // and keeping physics moving avoids the “static ball” symptom.
     
     // Check if window still exists and is visible
     NSWindow* window = [self window];
@@ -667,6 +1132,7 @@ static os_log_t getLog() {
     //    screensaver windows might not always be key/main, especially on startup)
     // This defensive check ensures we don't play sounds if the window isn't visible
     BOOL shouldPlaySound = _isAnimating && _config->enableSound && ![self isPreview] && 
+                           !_awaitingStableDrawable &&
                            [window isVisible];
     
     if (shouldPlaySound) {
@@ -689,6 +1155,8 @@ static os_log_t getLog() {
     if (!_isAnimating) {
         return;
     }
+
+    // If we’re waiting for a stable drawable, still advance physics, but keep sounds off (see shouldPlaySound).
     
     // Check if window still exists and is visible
     NSWindow* window = [self window];
@@ -724,6 +1192,7 @@ static os_log_t getLog() {
     
     // Play sounds for new collisions
     BOOL shouldPlaySound = _isAnimating && _config->enableSound && ![self isPreview] && 
+                           !_awaitingStableDrawable &&
                            [window isVisible];
     
     if (shouldPlaySound) {

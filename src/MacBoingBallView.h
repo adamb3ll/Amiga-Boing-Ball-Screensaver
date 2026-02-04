@@ -30,6 +30,26 @@ struct RenderConfig;
     BOOL _cachedIsPreview;  // Cached isPreview state
     CGLContextObj _cachedCGLContext;  // Cached CGL context for cleanup
     
+    // Drawable settling after wake / initial start (prevents “bottom-left only” first-run glitches)
+    BOOL _awaitingStableDrawable;
+    NSSize _lastObservedDrawablePixels;
+    int _stableDrawableFrames;
+    double _drawableSettleDeadline; // platform time (seconds)
+    BOOL _didAttemptGLRecovery; // avoid repeated expensive rebuilds
+    
+    // Some macOS screensaver hosts appear to render correctly but refuse to report
+    // kCGLCPSurfaceBackingSize (returns kCGLNoError with dims={0,0}). Once we observe that
+    // the viewport is stable and rendering is working, stop using drawable size queries
+    // to avoid settling thrash (flicker/jank).
+    BOOL _ignoreDrawableSizeQuery;
+
+    // Per-view mismatch counter (must NOT be static; we have one instance per display).
+    int _mismatchFrames;
+    
+    // Throttle expensive "nudge" work while settling (context update / drawable rebind).
+    double _nextSettleNudgeTime;
+    BOOL _didFullRebindThisSettle;
+
     // Configuration sheet
     IBOutlet NSWindow* _configSheet;
     IBOutlet NSButton* _floorShadowCheckbox;
